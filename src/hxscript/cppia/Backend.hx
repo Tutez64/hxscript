@@ -580,18 +580,22 @@ class Backend {
 		return null;
 	}
 
+	/** How many modules of a refused batch `leaveOut` tries at most before the batch is split. */
+	static inline var leaveOutTries:Int = 3;
+
 	/**
 	 * Compiles a refused batch again without one module at a time, and keeps the first the loader takes.
 	 *
 	 * Split in halves instead, the batch loses its references across the cut: a half cannot name the
 	 * other's classes, so its modules that use them are left interpreted as `compiled elsewhere`, though
-	 * nothing is wrong with them. Without the culprit, the rest compiles as the one batch it was. A module that used the culprit is
-	 * left interpreted with it, as it has to be.
+	 * nothing is wrong with them. Without the culprit, the rest compiles as the one batch it was. A
+	 * module that used the culprit is left interpreted with it, as it has to be.
 	 *
-	 * The modules that write a name the loader's complaint holds are tried first, the most such names
-	 * first, so a link failure, which names what did not link, is usually found by the first attempt.
-	 * An attempt refused for a link fails before anything in it has started. When no single module is
-	 * to blame, the batch is split as before.
+	 * Only the modules that write a name the loader's complaint holds are tried, the most such names
+	 * first and at most `leaveOutTries` of them, so a link failure, which names what did not link, is
+	 * found by the first attempt, and a refusal that names no module costs no attempt at all. An
+	 * attempt refused for a link fails before anything in it has started. When none of them loads, the
+	 * batch is split as before.
 	 *
 	 * @param group The refused batch.
 	 * @param result What it compiled to.
@@ -628,7 +632,8 @@ class Backend {
 	}
 
 	/**
-	 * A refused batch's modules, those that write the most names the loader's complaint holds first.
+	 * The modules of a refused batch that write a name the loader's complaint holds, those that write
+	 * the most such names first, at most `leaveOutTries` of them.
 	 *
 	 * A name counts when the complaint has it whole, between characters no name has, so a short string
 	 * a module happens to write does not count for being part of a longer word.
@@ -636,7 +641,7 @@ class Backend {
 	 * @param group The refused batch.
 	 * @param result What it compiled to, with what each module writes.
 	 * @param fault The loader's complaint.
-	 * @return The modules that compiled, in the order to leave them out.
+	 * @return The modules to leave out, in the order to try them.
 	 */
 	static function suspects(group:Array<Module>, result:Result, fault:String):Array<Module> {
 		var scored:Array<{module:Module, score:Int, at:Int}> = [];
@@ -653,11 +658,12 @@ class Backend {
 					if (named(fault, name))
 						score++;
 
-			scored.push({module: module, score: score, at: i});
+			if (score > 0)
+				scored.push({module: module, score: score, at: i});
 		}
 
 		scored.sort(function(a, b) return a.score != b.score ? b.score - a.score : a.at - b.at);
-		return [for (entry in scored) entry.module];
+		return [for (i in 0...(scored.length < leaveOutTries ? scored.length : leaveOutTries)) scored[i].module];
 	}
 
 	/** Whether a complaint holds a name whole, between characters that are no part of a name. */
@@ -715,6 +721,7 @@ class Backend {
 			 */
 			try {
 				cpp.cppia.Host.enableJit(true);
+				jitDropped = false;
 			} catch (e:haxe.Exception) {
 				jit = false;
 			}

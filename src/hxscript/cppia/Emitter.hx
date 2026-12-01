@@ -99,9 +99,6 @@ class Emitter {
 	 */
 	var scopeWritten:Array<StringMap<String>>;
 
-	/** The value type of each map local in scope, by name, when it was written and is an array. */
-	var scopeMapValues:Array<StringMap<CType>>;
-
 	/** Full path for each short type name in view, from imports, declarations and ambient types. */
 	var typePaths:StringMap<String>;
 
@@ -113,6 +110,13 @@ class Emitter {
 
 	/** The types the batch declares, by package: what a module of that package names bare. */
 	var declaredIn:StringMap<Array<String>> = new StringMap();
+
+	/**
+	 * What each bare name a module of the batch declared or imported named, as the last module to bind
+	 * it had it: what the batch's one table held before names stayed in their module, asked by
+	 * `lastResort` only.
+	 */
+	var leaked:StringMap<String> = new StringMap();
 
 	/** How many typedef hops to follow before giving up, so a cycle cannot spin. */
 	static inline var TYPEDEF_DEPTH:Int = 8;
@@ -150,12 +154,6 @@ class Emitter {
 	 * `Array.Object`, so a nested literal has no way to recover what its own elements are.
 	 */
 	var expectedElem:Null<CType> = null;
-
-	/** The array type the method being emitted declares it returns, or null when it is not one. */
-	var returnArray:Null<String> = null;
-
-	/** That array's declared element type, as `expectedElem` carries it for a nested literal. */
-	var returnElem:Null<CType> = null;
 
 	/**
 	 * Paths in this batch that were declared as abstracts rather than classes.
@@ -225,21 +223,12 @@ class Emitter {
 
 	/**
 	 * The types a batch type's methods declare their arguments with, by `owner method`, a leading
-	 * null for each argument a call writes itself.
-	 *
-	 * An array literal passed as one is built as the array the argument declares: built untyped, the
-	 * method's typed reads and writes took it for that array and ended the process.
+	 * null for each argument a call writes itself. What `emitArgs` converts an array argument to.
 	 */
 	var methodArgs:StringMap<Array<Null<CType>>> = new StringMap();
 
 	/** The array spellings whose elements are stored unboxed, which an array of anything else is not. */
 	static final SCALAR_ARRAYS:Array<String> = ['Array.int', 'Array.Float', 'Array.bool', 'Array.String'];
-
-	/** The map types whose last type parameter is their values'. */
-	static final MAP_TYPES:Array<String> = ['Map', 'StringMap', 'IntMap', 'ObjectMap', 'EnumValueMap', 'WeakMap'];
-
-	/** The value type of each map field of the class being emitted, by field name, when it is an array. */
-	var fieldMapValues:StringMap<CType> = new StringMap();
 
 	/** Each batch class's superclass path, empty for none, for walking a constructor chain. */
 	var batchSupers:StringMap<String> = new StringMap();
@@ -370,6 +359,9 @@ class Emitter {
 	/** Its static fields, read the same way. */
 	var statics:StringMap<Bool>;
 
+	/** The statics of the class being emitted that a pattern compares rather than binds: inline, final or never written. */
+	var constantStatics:StringMap<Bool> = new StringMap();
+
 	/** Declared types of its instance fields. */
 	var memberTypes:StringMap<String>;
 
@@ -423,7 +415,6 @@ class Emitter {
 		scopes = [];
 		scopeTypes = [];
 		scopeWritten = [];
-		scopeMapValues = [];
 		typePaths = new StringMap();
 		moduleClasses = new StringMap();
 		classVars = new StringMap();
@@ -662,6 +653,8 @@ class Emitter {
 				case _:
 			}
 		}
+
+		lastResort();
 	}
 
 	/**
@@ -844,6 +837,8 @@ class Emitter {
 				case _:
 			}
 		}
+
+		lastResort();
 	}
 
 	/**
@@ -871,6 +866,7 @@ class Emitter {
 
 			var full:String = pack.length > 0 ? pack + '.' + name : name;
 			var held:Null<Array<String>> = declaredIn.get(pack);
+			leaked.set(name, full);
 
 			if (held == null)
 				declaredIn.set(pack, held = []);
@@ -1024,19 +1020,11 @@ class Emitter {
 		}
 		members = new StringMap();
 		statics = new StringMap();
+		constantStatics = new StringMap();
 		memberTypes = new StringMap();
 		staticTypes = new StringMap();
-		fieldMapValues = new StringMap();
 
 		for (f in c.fields) {
-			switch (f.kind) {
-				case KVar(v):
-					var values:Null<CType> = mapValueType(writtenOrChecked(v.type, v.expr));
-					if (values != null)
-						fieldMapValues.set(f.name, values);
-				case _:
-			}
-
 			var declared:String = switch (f.kind) {
 				case KVar(v): v.type == null ? null : typeName(v.type);
 				case KFunction(fn): fn.ret == null ? null : typeName(fn.ret);
@@ -1046,6 +1034,8 @@ class Emitter {
 
 			if (hasAccess(f, AStatic)) {
 				statics.set(f.name, isMethod);
+				if (hxscript.types.ScriptedClass.isConstantField(f))
+					constantStatics.set(f.name, true);
 				if (declared != null)
 					staticTypes.set(f.name, declared);
 			} else {
@@ -1297,11 +1287,6 @@ class Emitter {
 	function emitFun(args:Array<Argument>, body:Expr, ret:Null<CType>, pos:Position):Void {
 		pushScope();
 
-		var outerReturn:Null<String> = returnArray;
-		var outerReturnElem:Null<CType> = returnElem;
-		returnArray = ret == null ? null : elementArray(typeName(ret));
-		returnElem = returnArray == null ? null : arrayElemOf(ret);
-
 		var prologue:Array<Expr> = [];
 		for (a in args) {
 			if (a.value != null) {
@@ -1347,7 +1332,6 @@ class Emitter {
 
 			noteArrayElement(a.name, a.t);
 			var id:Int = declareVar(a.name, loose ? null : spelling, a.t == null ? null : typeName(a.t));
-			noteMapValue(a.name, a.t);
 
 			w.str(a.name);
 			w.int(id);
@@ -1367,8 +1351,6 @@ class Emitter {
 		else
 			expr({e: EBlock(entry.concat([boxedBody])), pos: pos});
 
-		returnArray = outerReturn;
-		returnElem = outerReturnElem;
 		popScope();
 	}
 
@@ -1382,10 +1364,8 @@ class Emitter {
 	 * @throws Unsupported If it has no cppia spelling.
 	 */
 	function expr(e:Expr):Void {
-		if (e != null && !e.e.match(EArrayDecl(_) | ENew('Array', []))) {
+		if (e != null && !e.e.match(EArrayDecl(_)))
 			expectedArray = null;
-			expectedElem = null;
-		}
 
 		if (e == null) {
 			w.pos(0);
@@ -1500,12 +1480,8 @@ class Emitter {
 					w.type('');
 					if (returnsBool)
 						boolean(v, line);
-					else {
-						expectedArray = returnArray;
-						expectedElem = returnElem;
-						storedAs(v, returnArray, line);
+					else
 						expr(v);
-					}
 				}
 
 			case EThrow(v):
@@ -1552,10 +1528,6 @@ class Emitter {
 						throw new Unsupported('unary operator ' + op, e.pos);
 				}
 				expr(inner);
-
-			case ECall(callee = {e: EField(map, 'set', _)}, [key, value]) if (mapValueOf(map) != null):
-				// Stored in a map whose values are arrays, a literal is built as that array.
-				emitCall(callee, [key, {e: ECheckType(value, mapValueOf(map)), pos: value.pos}], e.pos);
 
 			case ECall(callee, params):
 				emitCall(callee, params, e.pos);
@@ -1624,10 +1596,6 @@ class Emitter {
 
 				expectedArray = null;
 				expectedElem = null;
-
-			// `new Array()` is the empty literal, and is built as the array expected of it the same way.
-			case ENew('Array', []):
-				expr({e: EArrayDecl([]), pos: e.pos});
 
 			case ENew(cl, params):
 				var boxed:Null<String> = abstractPathOf(cl);
@@ -1721,12 +1689,7 @@ class Emitter {
 				w.token('CAST');
 				expr(inner);
 
-			case ECheckType(inner, t):
-				var want:Null<String> = elementArray(typeName(t));
-				var elem:Null<CType> = want == null ? null : arrayElemOf(t);
-				expectedArray = want;
-				expectedElem = elem;
-				storedAs(inner, want, line);
+			case ECheckType(inner, _):
 				expr(inner);
 
 			case EMeta(':hxsFieldInit', _, inner):
@@ -1796,14 +1759,10 @@ class Emitter {
 					// statics taking the boxed value, and a call it did not recognise was emitted as an
 					// instance call on the type the abstract wraps, which the loader resolves to nothing.
 					var known:Null<String> = t == null ? inferType(init) : typeName(t);
-					// A local read out of a map whose values are arrays is written down as one, so a
-					// literal assigned to it later is built as that array. Only written: what its reads
-					// emit stays as it was, since what the map holds may have been put there untyped.
-					var written:Null<String> = t == null ? readArray(init) : null;
 					var stored:String = t != null ? typeName(t) : literalType(init);
 
 					if (init == null) {
-						var id:Int = declareVar(n, known, written);
+						var id:Int = declareVar(n, known);
 						w.token('VARDECL');
 						w.str(n);
 						w.int(id);
@@ -1819,7 +1778,10 @@ class Emitter {
 						w.type('');
 
 						var declared:Null<String> = elementArray(t == null ? null : typeName(t));
-						storedAs(init, declared, item.pos == null ? 0 : item.pos.line);
+
+						// A local is read as the array it is written as, or else as the one its
+						// initialiser is known to give, such as a method's declared return.
+						storedAs(init, t == null ? elementArray(known) : declared, item.pos == null ? 0 : item.pos.line);
 						if (declared == null && temporaryArray != null) {
 							declared = temporaryArray;
 							temporaryArray = null;
@@ -1827,9 +1789,8 @@ class Emitter {
 
 						expectedArray = declared;
 						expr(init);
-						bindVar(n, id, known, written);
+						bindVar(n, id, known);
 					}
-					noteMapValue(n, writtenOrChecked(t, init));
 					w.newline();
 
 				case _:
@@ -1954,7 +1915,7 @@ class Emitter {
 				w.pos(line);
 				w.token('s');
 				w.str(member);
-				expectedArray = assignedArray(e1);
+				expectedArray = elementArray(inferType(e1));
 				boolean(e2, line);
 				return;
 			}
@@ -1967,13 +1928,14 @@ class Emitter {
 			switch (e1.e) {
 				case EArray(map, key) if (keyed(map, key)):
 					w.pos(line);
-					w.token('CALLSTATIC');
+					w.token('CALL');
+					w.int(3);
+					w.pos(line);
+					w.token('FSTATIC');
 					w.type('hxscript.runtime.Indexing');
 					w.str('set');
-					w.int(3);
 					expr(map);
 					expr(key);
-					expectedArray = assignedArray(e1);
 					boolean(e2, line);
 					return;
 				case _:
@@ -1984,7 +1946,7 @@ class Emitter {
 			writingTo = true;
 			expr(e1);
 			writingTo = false;
-			expectedArray = assignedArray(e1);
+			expectedArray = elementArray(inferType(e1));
 			storedAs(e2, expectedArray, line);
 			boolean(e2, line);
 			return;
@@ -3314,9 +3276,10 @@ class Emitter {
 	 * The name a case binds, when its pattern is a bare identifier rather than a value to match.
 	 *
 	 * hxscript treats any such identifier as a capture that always matches and rebinds, so it cannot
-	 * be emitted as an equality test. `true`, `false` and `null` are literals, not captures, and a
-	 * static of the class, a module field or an imported one is a value to compare, as Haxe matches
-	 * an inline or read-only static and the interpreter compares it.
+	 * be emitted as an equality test. `true`, `false` and `null` are literals, not captures, and so
+	 * are a module field and an imported one, which the interpreter compares. A static of the class is
+	 * a value to compare when Haxe matches it as one (inline, final, or never written) or when its
+	 * name is upper-case; a plain lower-case `static var` stays a capture, as in Haxe.
 	 *
 	 * @param c The case to inspect.
 	 * @return The bound name, or null when the case matches by value.
@@ -3330,7 +3293,7 @@ class Emitter {
 						&& name != 'null'
 						&& !typePaths.exists(name)
 						&& enumOwning(name) == null
-						&& !statics.exists(name)
+						&& !(statics.exists(name) && (hxscript.types.TypeTools.isTypeIdentifier(name) || constantStatics.exists(name)))
 						&& !moduleFields.exists(name)
 						&& !importedFields.exists(name))
 						return name;
@@ -3781,8 +3744,6 @@ class Emitter {
 		if (t == null)
 			return null;
 		switch (t) {
-			case CTPath(['Null'], params) if (params != null && params.length == 1):
-				return arrayElemOf(params[0]);
 			case CTPath(path, params):
 				return (path.join('.') == 'Array' && params != null && params.length == 1) ? params[0] : null;
 			case CTParent(inner) | CTOpt(inner) | CTNamed(_, inner):
@@ -3790,6 +3751,11 @@ class Emitter {
 			case _:
 				return null;
 		}
+	}
+
+	/** Whether an expression is an array literal, which is built as the array expected of it. */
+	static inline function isArrayLiteral(e:Expr):Bool {
+		return e.e.match(EArrayDecl(_));
 	}
 
 	/** An array type carrying an element kind, or null for anything else. */
@@ -4253,130 +4219,6 @@ class Emitter {
 	}
 
 	/**
-	 * The array a literal assigned to `target` has to be built as: its type, a local's written type,
-	 * which an optional argument's slot does not keep, or the values of the map it indexes.
-	 *
-	 * @param target What is assigned.
-	 * @return The cppia array spelling, or null for an untyped literal.
-	 */
-	function assignedArray(target:Expr):Null<String> {
-		var known:Null<String> = elementArray(inferType(target));
-		if (known != null)
-			return known;
-
-		switch (target.e) {
-			case EArray(_, _):
-				return readArray(target);
-			case _:
-		}
-
-		var name:String = varNameOf(target);
-		return (name != '' && lookupVar(name) != null) ? elementArray(writtenVarType(name)) : null;
-	}
-
-	/**
-	 * The array a read out of a map gives, from the map's declared value type: `map.get(key)` or
-	 * `map[key]`.
-	 *
-	 * @param e The read.
-	 * @return The cppia array spelling, or null when it is not such a read.
-	 */
-	function readArray(e:Null<Expr>):Null<String> {
-		if (e == null)
-			return null;
-
-		var values:Null<CType> = switch (e.e) {
-			case ECall({e: EField(map, 'get', _)}, [_]): mapValueOf(map);
-			case EArray(map, _): mapValueOf(map);
-			case EParent(inner): return readArray(inner);
-			case _: null;
-		}
-		return values == null ? null : elementArray(typeName(values));
-	}
-
-	/**
-	 * The declared value type of a map a script names: a local or argument written with a map type,
-	 * or a field of the class being emitted.
-	 *
-	 * @param map The map expression.
-	 * @return Its value type when that is an array, otherwise null.
-	 */
-	function mapValueOf(map:Expr):Null<CType> {
-		switch (map.e) {
-			case EParent(inner):
-				return mapValueOf(inner);
-
-			case EIdent(v):
-				var i:Int = scopes.length - 1;
-				while (i >= 0) {
-					if (scopes[i].exists(v))
-						return scopeMapValues[i].get(v);
-					i--;
-				}
-				return fieldMapValues.get(v);
-
-			case EField({e: EIdent('this')}, f, _):
-				return fieldMapValues.get(f);
-
-			case EField(owner, f, _) if (typeOf(owner) == currentClass):
-				return fieldMapValues.get(f);
-
-			case _:
-				return null;
-		}
-	}
-
-	/**
-	 * The value type of a written map type, when it is an array.
-	 *
-	 * @param t The written type.
-	 * @return The value type, or null.
-	 */
-	function mapValueType(t:Null<CType>):Null<CType> {
-		if (t == null)
-			return null;
-
-		switch (t) {
-			case CTPath(path, params) if (params != null && params.length > 0):
-				var last:String = path[path.length - 1];
-				if (last == 'Null' && params.length == 1)
-					return mapValueType(params[0]);
-				if (MAP_TYPES.indexOf(last) < 0)
-					return null;
-				var values:CType = params[params.length - 1];
-				return arrayNameOf(values) == null ? null : values;
-			case CTParent(inner) | CTOpt(inner) | CTNamed(_, inner):
-				return mapValueType(inner);
-			case _:
-				return null;
-		}
-	}
-
-	/**
-	 * The type a variable was written with, else the one its initialiser is checked against, which
-	 * is where the parser keeps `new Map<K, V>()`'s parameters.
-	 *
-	 * @param t The written type, if any.
-	 * @param init The initialiser, if any.
-	 * @return The type, or null.
-	 */
-	static function writtenOrChecked(t:Null<CType>, init:Null<Expr>):Null<CType> {
-		if (t != null || init == null)
-			return t;
-		return switch (init.e) {
-			case ECheckType(_, checked): checked;
-			case _: null;
-		}
-	}
-
-	/** Records a local's map value type, when it was written as a map of arrays. */
-	function noteMapValue(name:String, t:Null<CType>):Void {
-		var values:Null<CType> = mapValueType(t);
-		if (values != null && scopeMapValues.length > 0)
-			scopeMapValues[scopeMapValues.length - 1].set(name, values);
-	}
-
-	/**
 	 * Remembers that a local holds an array of one of this batch's abstracts.
 	 *
 	 * The erased spelling cannot carry it: `Array<Meters>` becomes `Array.int`, which is right for
@@ -4489,35 +4331,24 @@ class Emitter {
 	}
 
 	/**
-	 * Whether a value is already the typed array `array` without a conversion: a literal, which is
-	 * built as the array expected of it, or what is known to be that array.
+	 * Converts a value stored where a typed array is declared to that array, as Haxe's own cppia does
+	 * with `TODATAARRAY`: a local, an assignment, a static's initialiser or an argument whose type is
+	 * `Array<Float>`, `Array<Int>`, `Array<Bool>` or `Array<String>`. The loader stores the object as
+	 * it is, and a `Dynamic` array kept there was then read and written as the typed array, with
+	 * elements of another size, and the process ended.
 	 *
-	 * @param e The value.
-	 * @param array The cppia array spelling.
-	 */
-	function builtAs(e:Expr, array:String):Bool {
-		return switch (e.e) {
-			case EArrayDecl(_) | ENew('Array', []): true;
-			case ECheckType({e: EArrayDecl(_) | ENew('Array', [])}, _): true;
-			case EParent(inner): builtAs(inner, array);
-			case _: inferType(e) == array;
-		}
-	}
-
-	/**
-	 * Converts a value stored where a typed array is declared (a local, a field, a static, a return,
-	 * an argument or a type check) to that array, unless it already is one, as Haxe's own cppia does
-	 * with `TODATAARRAY`. The loader stores the object as it is: a `Dynamic` array kept there was then
-	 * read and written as the typed array, with elements of another size, and the process ended.
-	 *
-	 * `TODATAARRAY` gives back an array that already is the typed one, and a null, as they are.
+	 * An array literal is built as the array expected of it, and is left alone. Anything else is
+	 * converted, since a declared type is no proof of what a value holds: a method's return and a
+	 * field may hold a `Dynamic` array an untyped literal left there. `TODATAARRAY` hands back an
+	 * array that already is the typed one, and a null, as they are, with one type check, and keeps a
+	 * `Dynamic` array shared.
 	 *
 	 * @param value The value stored.
 	 * @param array The cppia array spelling declared there, or null when it is not an array.
 	 * @param line The line to attribute the conversion to.
 	 */
 	function storedAs(value:Null<Expr>, array:Null<String>, line:Int):Void {
-		if (value == null || array == null || SCALAR_ARRAYS.indexOf(array) < 0 || builtAs(value, array))
+		if (value == null || array == null || SCALAR_ARRAYS.indexOf(array) < 0 || isArrayLiteral(value))
 			return;
 		w.pos(line);
 		w.token('TODATAARRAY');
@@ -4527,12 +4358,16 @@ class Emitter {
 	/**
 	 * Writes a call's arguments, then a null for each optional the call left off.
 	 *
+	 * An argument whose parameter declares `Array<Float>`, `Array<Int>`, `Array<Bool>` or
+	 * `Array<String>` is handed over as that array, as `storedAs` says: the loader passes the object
+	 * as it is, and a `Dynamic` array was then read and written by the method's typed builtins, which
+	 * took its elements for the declared ones and ended the process.
+	 *
 	 * @param params The arguments as written.
 	 * @param wanted The arity being written.
 	 * @param leading Arguments the caller writes itself before these.
 	 * @param line The line to attribute the nulls to.
-	 * @param owner The declaring type's full path, when it is a batch type, so an array literal
-	 *   argument is built as the array its parameter declares.
+	 * @param owner The declaring type's full path, when it is a batch type.
 	 * @param name The method being called.
 	 */
 	function emitArgs(params:Array<Expr>, wanted:Int, leading:Int, line:Int, ?owner:String, ?name:String):Void {
@@ -4542,13 +4377,14 @@ class Emitter {
 			var t:Null<CType> = (types == null || i + leading >= types.length) ? null : types[i + leading];
 			var array:Null<String> = t == null ? null : elementArray(typeName(t));
 
+			if (array != null && SCALAR_ARRAYS.indexOf(array) >= 0 && isArrayLiteral(params[i])) {
+				expectedArray = array;
+				expectedElem = arrayElemOf(t);
+			}
+
 			storedAs(params[i], array, line);
-			expectedArray = array;
-			expectedElem = array == null ? null : arrayElemOf(t);
 			expr(params[i]);
 		}
-		expectedArray = null;
-		expectedElem = null;
 
 		var i:Int = params.length + leading;
 		while (i < wanted) {
@@ -5314,7 +5150,27 @@ class Emitter {
 		}
 
 		bind(short, full);
+		leaked.set(short, full);
 		bindConstructors(full);
+	}
+
+	/**
+	 * Names what another module of the batch declared or imported, for a bare name the module being
+	 * read would not resolve at all otherwise, once its own names are bound.
+	 *
+	 * Not valid Haxe, and the interpreter refuses it, but when the batch's names were one table a
+	 * module could use bare a type another package declared, or another module imported, and on an
+	 * hxcpp host that compiled and ran. A name the module binds itself, a host type `worldType` finds
+	 * and `Map`, which already means the standard map to every module, are left as they are: only a
+	 * name that would mean nothing falls back to what the batch's table held for it.
+	 */
+	function lastResort():Void {
+		for (short in leaked.keys()) {
+			if (short == 'Map' || typePaths.exists(short) || worldType(short) != null)
+				continue;
+
+			bind(short, leaked.get(short));
+		}
 	}
 
 	/**
@@ -5613,7 +5469,18 @@ class Emitter {
 
 			case EField(_, _, _):
 				var path:Null<String> = dottedPath(e);
-				if (path != null && moduleClasses.exists(path))
+				if (path == null)
+					return null;
+
+				/**
+				 * A chain whose first name is a value is a field of that value, whatever class of the batch
+				 * the whole path also names: `var p = {Sub: 5}; p.Sub` beside a class `p.Sub`.
+				 */
+				var root:String = path.substr(0, path.indexOf('.'));
+				if (lookupVar(root) != null || members.exists(root) || statics.exists(root) || moduleFields.exists(root))
+					return null;
+
+				if (moduleClasses.exists(path))
 					return path;
 				return hostTypePath(path);
 
@@ -5787,12 +5654,8 @@ class Emitter {
 				if (joined == 'Array')
 					return arrayTypeName(params);
 
-				// `Null` only matters to a basic type, which it boxes. An array is an object either way,
-				// and a literal stored where one is declared has to be built as that array.
-				if (joined == 'Null') {
-					var arrayOf:Bool = params != null && params.length == 1 && arrayNameOf(params[0]) != null;
-					return arrayOf ? typeName(params[0]) : '';
-				}
+				if (joined == 'Null')
+					return '';
 
 				if (path.length == 1 && typePaths.exists(joined))
 					return typePaths.get(joined);
@@ -5813,8 +5676,6 @@ class Emitter {
 		if (t == null)
 			return null;
 		switch (t) {
-			case CTPath(['Null'], params) if (params != null && params.length == 1):
-				return arrayNameOf(params[0]);
 			case CTPath(path, params):
 				return path.join('.') == 'Array' ? arrayTypeName(params) : null;
 			case CTParent(inner) | CTOpt(inner) | CTNamed(_, inner):
@@ -5870,7 +5731,6 @@ class Emitter {
 		scopes.push(new StringMap());
 		scopeTypes.push(new StringMap());
 		scopeWritten.push(new StringMap());
-		scopeMapValues.push(new StringMap());
 	}
 
 	/** Closes the innermost scope. */
@@ -5878,7 +5738,6 @@ class Emitter {
 		scopes.pop();
 		scopeTypes.pop();
 		scopeWritten.pop();
-		scopeMapValues.pop();
 	}
 
 	/**
@@ -6006,14 +5865,6 @@ class Emitter {
 					return typePaths.get(cl);
 				// `new Map<K, V>()` arrives as the map class its key selected, which no import names.
 				return isMapType(cl) ? cl : null;
-
-			// What the parser keeps of `new Array<T>()` and `new Map<K, V>()`. A literal checked as an
-			// array is built as one; anything else checked is only what it was.
-			case ECheckType({e: EArrayDecl(_) | ENew('Array', [])}, t) if (elementArray(typeName(t)) != null):
-				return elementArray(typeName(t));
-
-			case ECheckType(inner, _):
-				return inferType(inner);
 
 			case EBinop(op, _, _) if (COMPARISONS.indexOf(op) >= 0):
 				return 'Bool';

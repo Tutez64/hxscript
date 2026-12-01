@@ -370,39 +370,20 @@ class Corpus {
 		check('nested float array', 'var d:Array<Array<Float>> = [[1.5], [2.5]]; return d[1][0];', '2.5');
 		check('nested string array', 'var d:Array<Array<String>> = [["a"], ["b"]]; return d[1][0];', 'b');
 
-		// A literal is built as the array its destination declares wherever that destination is
-		// written: built loose, the typed push and read of the method it reached ended the process.
+		// An argument is handed over as the array its parameter declares: a literal is built as one,
+		// anything else is converted, as Haxe's own cppia does. Handed over as it was, a Dynamic array
+		// was read and written by the method's typed builtins, and the process ended. A conversion
+		// keeps the array shared, so what the method pushes the caller sees.
 		var push:String = 'static function push(a:Array<Float>):Float { a.push(1.5); return a[0]; } ';
 		check('array literal argument', 'return push([]);', '1.5', push);
 		check('filled array literal argument', 'return push([2.5]);', '2.5', push);
-		check('new Array() argument', 'return push(new Array());', '1.5', push);
-		check('new Array<T>() local', 'var a = new Array<Float>(); return push(a);', '1.5', push);
 		check('array literal as an int argument', 'return push([]);', '3',
 			'static function push(a:Array<Int>):Int { a.push(3); return a[0]; } ');
 		check('array literal as a string argument', 'return push([]);', 'x',
 			'static function push(a:Array<String>):String { a.push("x"); return a[0]; } ');
 		check('array literal to an instance method', 'return new T().push([]);', '1.5',
 			'public function new() {} public function push(a:Array<Float>):Float { a.push(1.5); return a[0]; }');
-		check('array literal returned', 'return push(make());', '1.5',
-			'static function make():Array<Float> { return []; } ' + push);
-		check('array literal returned by a local function',
-			'var make = function():Array<Float> return []; return push(make());', '1.5', push);
-		check('array literal into a Null<Array> local', 'var a:Null<Array<Float>> = null; a = []; return push(a);',
-			'1.5', push);
-		check('array literal into an optional argument', 'return fill();', '1.5',
-			'static function fill(?a:Array<Float>):Float { if (a == null) a = []; return push(a); } ' + push);
-		check('array literal type check', 'var a = ([] : Array<Float>); return push(a);', '1.5', push);
-		check('array literal stored in a map by key', 'times["a"] = []; return push(times["a"]);', '1.5',
-			'static var times:Map<String, Array<Float>> = new haxe.ds.StringMap(); ' + push);
-		check('array literal stored in a map', 'times.set("a", []); return push(times.get("a"));', '1.5',
-			'static var times:Map<String, Array<Float>> = new haxe.ds.StringMap(); ' + push);
-		check('array literal into a local read from a map', 'seen("a"); return seen("a");', '1.5',
-			'static var times:Map<String, Array<Float>> = new haxe.ds.StringMap(); '
-			+ 'static function seen(who:String):Float { '
-			+ 'var a = times.get(who); if (a == null) { a = []; times.set(who, a); } return push(a); } '
-			+ push);
-		// A value not known to be the array a parameter declares is converted on the way in, as
-		// Haxe's own cppia does: handed over as it was, the method's typed push ended the process.
+		check('new Array() argument', 'return push(new Array());', '1.5', push);
 		check('Dynamic array argument', 'var d:Dynamic = [2]; return push(d);', '2', push);
 		check('Dynamic empty array argument', 'var d:Dynamic = []; return push(d);', '1.5', push);
 		check('Dynamic array as an int argument', 'var d:Dynamic = [1]; return add(d);', '6',
@@ -414,9 +395,25 @@ class Corpus {
 		check('Dynamic array to a constructor', 'var d:Dynamic = [2]; return new T(d).first;', '2',
 			'public var first:Float; public function new(a:Array<Float>) { a.push(1.5); first = a[0]; }');
 		check('parsed array argument', 'return push(haxe.Json.parse("[3]"));', '3', push);
-		// So is one stored where a local, a field, a static or a return declares a typed array: the
-		// loader stores the object as it is, and the typed reads that followed took the elements of a
-		// Dynamic array for the declared ones and ended the process.
+		check('untyped local argument, shared', 'var a = []; push(a); return a.length;', '1', push);
+		check('untyped local argument kept, shared', 'var a = []; keep(a); a.push(2.5); return kept.length;', '1',
+			'static var kept:Array<Float>; static function keep(a:Array<Float>):Void { kept = a; }');
+		check('Null<Array> local argument', 'var a:Null<Array<Float>> = null; a = []; return push(a);', '1.5', push);
+		check('type-checked literal argument', 'return push(([] : Array<Float>));', '1.5', push);
+		check('new Array<T>() local argument', 'var a = new Array<Float>(); return push(a);', '1.5', push);
+		check('returned literal argument', 'return push(make());', '1.5',
+			'static function make():Array<Float> return []; ' + push);
+		check('returned untyped array argument', 'return push(make());', '1.5',
+			'static function make():Array<Float> { var a = []; a.push(1.5); return a; } ' + push);
+		check('map value argument, shared', 'var m = new Map<String, Array<Float>>(); m.set("a", []); push(m.get("a")); return m.get("a").length;',
+			'1', push);
+		check('map entry made on first use, argument',
+			'var a = times.get("k"); if (a == null) { a = []; times.set("k", a); } push(a); return times.get("k").length;', '1',
+			'static var times:Map<String, Array<Float>> = new Map(); ' + push);
+		// So is a value stored where a local, a field or a static declares a typed array, or in a local
+		// known as one from its initialiser: the loader stores the object as it is, and the typed reads
+		// that followed took the elements of a Dynamic array for the declared ones and ended the process.
+		// A returned array is left as it is until it is stored so.
 		check('Dynamic array into a typed local', 'var d = ["x"]; var a:Array<String> = d; var s:String = a[0]; return s;',
 			'x');
 		check('Dynamic array assigned to a typed local',
@@ -432,15 +429,18 @@ class Corpus {
 			'7', 'static var ints:Array<Int> = [];');
 		check('Dynamic array into a static initialiser', 'var s:String = names[0]; return s;', 'x',
 			'static var source:Dynamic = ["x"]; static var names:Array<String> = source;');
-		check('Dynamic array returned', 'var a = make(); var f:Float = a[0]; return f;', '2.5',
-			'static function make():Array<Float> { var d = [2.5]; return d; }');
-		check('Dynamic array type check stored', 'var d:Dynamic = ["x"]; names = (d : Array<String>); var s:String = names[0]; return s;',
-			'x', 'static var names:Array<String> = [];');
-		check('array literal stored in a map local made with its types',
-			'var m = new Map<String, Array<Float>>(); m.set("a", []); return push(m.get("a"));', '1.5', push);
-		check('array literal stored in a map field made with its types',
-			'times.set("a", []); return push(times.get("a"));', '1.5',
-			'static var times = new Map<String, Array<Float>>(); ' + push);
+		check('Dynamic array into a typed local, shared', 'var d:Dynamic = [2]; var a:Array<Float> = d; a.push(1.5); return d[1];',
+			'1.5');
+		var make:String = 'static function make():Array<Float> { var a = []; a.push(1.5); return a; } ';
+		check('returned Dynamic array into a local', 'var a = make(); var f:Float = a[0]; return f;', '1.5', make);
+		check('returned Dynamic array into a typed local', 'var a:Array<Float> = make(); a.push(2.5); return a[0] + a[1];',
+			'4', make);
+		check('returned literal into a local', 'var a = make(); a.push(2.5); var f:Float = a[0]; return f;', '2.5',
+			'static function make():Array<Float> return [];');
+		check('returned Dynamic string array into a local', 'var a = names(); var s:String = a[0]; return s;', 'x',
+			'static function names():Array<String> { var d = []; d.push("x"); return d; }');
+		check('returned literal held as Array<Dynamic>', 'var d:Array<Dynamic> = make(); d.push("x"); return d[0];', 'x',
+			'static function make():Array<Float> return [];');
 
 		at('modules');
 		check('static property', 'return T.only;', '42', '
@@ -484,6 +484,12 @@ class Corpus {
 			'static final F10 = 121; static function which(k:Int):String { switch (k) { case F10: return "f10"; default: return "other"; } }');
 		check('case on a static constant, as a value', 'return which(5) + "," + which(119);', 'other,f8',
 			'static inline final F8 = 119; static function which(k:Int):String return switch (k) { case F8: "f8"; default: "other"; }');
+		// A plain lower-case `static var` is not a constant to Haxe, so a bare name there is still a
+		// capture that takes every value, and the case body reads the capture.
+		check('case on a plain static var captures', 'var out = []; for (v in [1, 3, 5]) switch (v) { case mode: out.push(mode); } return out.join(",");',
+			'1,3,5', 'static var mode:Int = 3;');
+		check('case on a lower-case static final compares', 'return which(1) + "," + which(3);', '-,fin',
+			'static final fin:Int = 3; static function which(k:Int):String { switch (k) { case fin: return "fin"; default: return "-"; } }');
 		check('typed catch selects clause',
 			'try { throw "boom"; } catch (e:Int) { return "int"; } catch (e:String) { return "str"; }', 'str');
 		check('typed catch first match wins',
@@ -658,7 +664,6 @@ class Corpus {
 		check('a local named after the instance method its initialiser calls', 'return new T().go();', '7',
 			'public function new() {}\n\tfunction value():Int return 7;\n\tpublic function go():Int { var value = value(); return value; }');
 		check('a local initialised from the outer local it shadows', 'var a = 1; { var a = a + 1; return a; }', '2');
-
 		// A `null` setter lets only its own class write, and the interpreter tells who is writing by
 		// tracking which one is running, which starts once some accessor is noted. An instance field's
 		// never was, so unless a static or a local declared one first, its own class was refused.

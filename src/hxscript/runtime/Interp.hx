@@ -2624,7 +2624,7 @@ class Interp {
 					 * A static of the class running, which Haxe matches as a constant when it is inline
 					 * or read-only: compared, not captured, and not an unknown name either.
 					 */
-					if (ownerClass != null && ownerClass.reflectHasField(id))
+					if (ownerClass != null && ownerClass.reflectHasField(id) && (id.isTypeIdentifier() || ownerClass.isConstantStatic(id)))
 						return matchValues(ownerClass.reflectGetField(id), match);
 
 					/**
@@ -3166,7 +3166,7 @@ class Interp {
 						unknown = field;
 					}
 
-					if (valued)
+					if (got != null || (valued && Config.strictNullAccess))
 						continue;
 				}
 

@@ -204,7 +204,9 @@ class ShapeEntry {
 		check('worker compiled without the class it reads', ['w.Worker'], false);
 
 		imports();
+		borrowedImport();
 		declared();
+		borrowedDeclared();
 
 		shapes('shapes: nothing compiled', [], false);
 		shapes('shapes: everything compiled', ['w.Colour', 'w.ShapeEntry'], true);
@@ -450,6 +452,34 @@ class ShapeEntry {
 	}
 
 	/**
+	 * A bare name another module imported, which means nothing in the module using it, still names
+	 * what that module imported, compiled, as it did when the batch's names were one table.
+	 *
+	 * It is not valid Haxe, and the interpreter refuses it, but on an hxcpp host it compiled and ran,
+	 * and taking imports back out of the table must not refuse a module that compiles today. The
+	 * module using it is read before the one importing it.
+	 */
+	static function borrowedImport():Void {
+		var kept:Class<Dynamic> = hostnames.Map;
+
+		var env:Environment = new Environment();
+		env.addModule(new Module('package borrow;\nclass Borrower {\n\tpublic function new() {}\n'
+			+ '\tpublic function run():Int {\n\t\tvar bag = new Bag();\n\t\tbag.add("a");\n\t\treturn bag.size();\n\t}\n'
+			+ '\tpublic static function go():Int {\n\t\treturn new Borrower().run();\n\t}\n}\n', 'Borrower', ['borrow'], 'borrow/Borrower.hx'));
+		env.addModule(new Module('package lend;\nimport hostnames.Map as Bag;\nclass Lender {\n\tpublic function new() {}\n'
+			+ '\tpublic function run():Int {\n\t\tvar bag = new Bag();\n\t\tbag.add("a");\n\t\tbag.add("b");\n\t\treturn bag.size();\n\t}\n'
+			+ '\tpublic static function go():Int {\n\t\treturn new Lender().run();\n\t}\n}\n', 'Lender', ['lend'], 'lend/Lender.hx'));
+		env.start();
+
+		var report = hxscript.compile.Compiler.compile(env);
+		TestCase.ok('borrowed import: the module using it compiled', report.compiled.indexOf('borrow.Borrower') >= 0);
+
+		var answer:Dynamic = try Reflect.callMethod(null, (cast env.resolve('borrow.Borrower') : ScriptedClass).reflectGetField('go'), [])
+			catch (e:Dynamic) 'threw: ' + e;
+		TestCase.eq('borrowed import: compiled', Std.string(answer), '1');
+	}
+
+	/**
 	 * A type a module declares is named bare in its package, and in no other.
 	 *
 	 * Every type of a batch was in the one table under its bare name, for every module: after a
@@ -490,6 +520,30 @@ class ShapeEntry {
 		var report = hxscript.compile.Compiler.compile(env);
 		TestCase.ok('declared: every module compiled', paths.concat(['own.Map', 'Rooted']).filter(path -> report.compiled.indexOf(path) < 0).length == 0);
 		TestCase.eq('declared: compiled', answers(paths), '3,3,3,3');
+	}
+
+	/**
+	 * A bare name another package declared, which means nothing in the module using it, still names
+	 * that type, compiled, as it did when the batch's names were one table.
+	 *
+	 * It is not valid Haxe, and the interpreter refuses it, but on an hxcpp host it compiled and ran,
+	 * and keeping a declared name to its package must not refuse a module that compiles today.
+	 */
+	static function borrowedDeclared():Void {
+		var env:Environment = new Environment();
+		env.addModule(new Module('package mods.a;\nclass User {\n\tpublic function new() {}\n'
+			+ '\tpublic function run():String {\n\t\treturn new Helper().hi();\n\t}\n'
+			+ '\tpublic static function go():String {\n\t\treturn new User().run();\n\t}\n}\n', 'User', ['mods', 'a'], 'mods/a/User.hx'));
+		env.addModule(new Module('package mods.b;\nclass Helper {\n\tpublic function new() {}\n'
+			+ '\tpublic function hi():String {\n\t\treturn "helper";\n\t}\n}\n', 'Helper', ['mods', 'b'], 'mods/b/Helper.hx'));
+		env.start();
+
+		var report = hxscript.compile.Compiler.compile(env);
+		TestCase.ok('borrowed declaration: the module using it compiled', report.compiled.indexOf('mods.a.User') >= 0);
+
+		var answer:Dynamic = try Reflect.callMethod(null, (cast env.resolve('mods.a.User') : ScriptedClass).reflectGetField('go'), [])
+			catch (e:Dynamic) 'threw: ' + e;
+		TestCase.eq('borrowed declaration: compiled', Std.string(answer), 'helper');
 	}
 
 	static function main():Void {

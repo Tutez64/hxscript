@@ -28,6 +28,7 @@ class LoadFailureTest {
 		skipping();
 		bootThrow();
 		narrowing();
+		twoFaults();
 		clean();
 	}
 
@@ -131,6 +132,7 @@ class LoadFailureTest {
 		TestCase.ok('the module whose boot throws is refused', report.failed.length == 1 && report.failed[0].name == 'Odd');
 		TestCase.ok('the module beside it still compiled', report.compiled.indexOf('u.Fine') >= 0);
 		TestCase.ok('the JIT is still on', Compiler.jit);
+		TestCase.ok('the JIT retry is still there for a later batch', Reflect.field(hxscript.cppia.Backend, 'jitDropped') == false);
 	}
 
 	/**
@@ -181,6 +183,43 @@ class LoadFailureTest {
 		var answer:Dynamic = call(env, 'nlink.User3');
 		if (answer != 2)
 			TestCase.bad('narrowing', 'a user gave ' + answer + ', expected 2');
+		else
+			TestCase.ok('a user still answers   ' + answer, true);
+	}
+
+	/**
+	 * Two modules the loader refuses in one batch: leaving either out alone does not load, so the batch
+	 * is split as before, and both are refused.
+	 *
+	 * Only the modules the complaint names are left out, so the attempts are the two culprits', not one
+	 * per module of the batch.
+	 */
+	static function twoFaults():Void {
+		var env:Environment = new Environment();
+		env.addModule(new Module('package nboth;\nclass Lib {\n\tpublic static function two():Int { return 2; }\n}\n', 'Lib',
+			['nboth'], 'Lib.hx'));
+		for (i in 0...4)
+			env.addModule(new Module('package nboth;\nclass User$i {\n\tpublic static function go():Int { return Lib.two(); }\n}\n',
+				'User$i', ['nboth'], 'User$i.hx'));
+		env.addModule(new Module('package nboth;\nclass BadRight {\n\tpublic static function go():Int { return HostAutoSize.RIGHT; }\n}\n',
+			'BadRight', ['nboth'], 'BadRight.hx'));
+		env.addModule(new Module('package nboth;\nclass BadCenter {\n\tpublic static function go():Int { return HostAutoSize.CENTER; }\n}\n',
+			'BadCenter', ['nboth'], 'BadCenter.hx'));
+		env.start();
+
+		var jit:Bool = Backend.jit;
+		Backend.jit = false;
+		var report:Report = Compiler.compile(env);
+		Backend.jit = jit;
+
+		var refused:Array<String> = [for (entry in report.failed) entry.name];
+		refused.sort(Reflect.compare);
+		TestCase.ok('both modules the loader refuses are refused   ' + refused.join(', '),
+			refused.length == 2 && refused[0] == 'BadCenter' && refused[1] == 'BadRight');
+
+		var answer:Dynamic = call(env, 'nboth.User2');
+		if (answer != 2)
+			TestCase.bad('two faults', 'a user gave ' + answer + ', expected 2');
 		else
 			TestCase.ok('a user still answers   ' + answer, true);
 	}
