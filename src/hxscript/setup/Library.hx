@@ -28,6 +28,10 @@ typedef Library = {
 	 * the library must not have its packages force-compiled in. Requiring `extension-androidtools` and
 	 * `android` together is what keeps the record off that build, and asking for the library alone
 	 * would turn a working desktop build into one that does not compile.
+	 *
+	 * **A define written after a `!` must be unset instead.** That is for a library another one passes
+	 * itself off as: NME's build tool defines `openfl` and remaps every `openfl` name onto `nme`, so the
+	 * OpenFL record asks for `openfl,!nme` and stands aside rather than wire NME a second time.
 	 */
 	var ?requires:String;
 
@@ -57,6 +61,24 @@ typedef Library = {
 	 * list that decides how large the binary gets. Keep it to what scripts actually subclass.
 	 */
 	var bases:Array<String>;
+
+	/**
+	 * Classes typed in full before any bridge exists, for a library whose own typing would otherwise
+	 * build a bridge part-way through one of its classes.
+	 *
+	 * A bridge reads back the methods of every class above it, which types their bodies, and that is
+	 * harmless unless the class being read is the one the compiler is in the middle of typing.
+	 * ceramic's `Entity` is that class: resolving the constraint of `component<C:Component>` builds
+	 * `Component`, whose `@:autoBuild` lets the pending bridges build, and the bridge then types
+	 * `component` while its `C` has no constraint yet. The build stops with
+	 * `Null<component.C> should be ceramic.Component` inside ceramic's own source, which reads as
+	 * ceramic being broken. Typing the class first, while no bridge is pending, leaves nothing for the
+	 * bridge to interrupt.
+	 *
+	 * Optional, and named per record rather than done for every base, because typing a class earlier
+	 * than it would have been is a change of order, and no build that works today should see one.
+	 */
+	@:optional var typeFirst:Array<String>;
 
 	/** Packages scanned for abstracts to wrap. Worth it for a library sized like flixel, not for one sized like openfl. */
 	var abstractPackages:Array<String>;

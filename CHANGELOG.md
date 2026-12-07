@@ -1,5 +1,76 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A preset for NME.** An NME build wires `nme.app`, `display`, `events`, `filters`, `geom`,
+  `media`, `net`, `system`, `text`, `ui`, `utils` and the smaller runtime packages, plus `nme.Lib`
+  and `nme.Assets`, bridges `nme.display.Sprite`, and gives the enum abstracts of `nme.text` and
+  `nme.net` a runtime form. It does so on JavaScript too, NME's `jsprime` target, leaving out
+  `Stage3D` and `OpenGLView` there, since `nme.gl.GL` is a stub on that target. `nme.net.http`, the
+  server NME's tool serves a web build with, is left out everywhere. `-D hxscript_setup_skip=nme`
+  turns it off.
+- **`requires` can name a define that must be unset**, written after a `!`.
+- **A preset for ceramic.** A ceramic project wires the whole `ceramic` package, including what its
+  enabled plugins add there, and the asset names its tool generates under `assets`, so
+  `assets.add(Images.HERO)` works from a script. It bridges `Entity`, `Visual`, `Quad`, `Scene`,
+  `Text` and `System`, and wraps the package's abstracts, thirty-nine with no plugin enabled,
+  leaving out the four whose wrapper does not build. `-D hxscript_setup_skip=ceramic` turns it off.
+- **ceramic's overloaded members are callable from a script.** ceramic writes them as
+  `extern inline overload`, which leaves no runtime form, so `input.keyPressed(KeyCode.SPACE)` or
+  `visual.scale(2)` found nothing to call. Thirty-four now have a shim in
+  `hxscript.lib.ceramic.Shims`: key, scan code, gamepad, mouse and touch polling, `Visual.scale` and
+  `hits`, `Assets.add`, `shader` and `shaderAsset`, `App.onceImmediate` and
+  `oncePostFlushImmediate`, the `NineSlice`, `Repeat` and `Shader` shorthands, `Fragment.get` and
+  both `toPng`. Each picks the overload from its arguments and calls it, so the body that runs is
+  ceramic's own.
+- **`Library.typeFirst`**, classes typed whole before any bridge is generated, for a library whose
+  own typing would otherwise build a bridge part-way through one of its classes. Only the ceramic
+  preset sets it, for `ceramic.Entity`.
+
+### Changed
+
+- **The openfl preset is off in an NME build.** NME's build tool defines `openfl` and remaps
+  `openfl` onto `nme` by default, so the preset switched on and wired NME a second time under
+  OpenFL's names, `openfl.display.Sprite` arriving as a second bridge of `nme.display.Sprite`. It
+  now asks for `openfl,!nme`. A build without NME is not affected.
+- **No libhxcpp warning in a ceramic build.** ceramic's tool points every project at the hxcpp it
+  ships and rewrites that on each setup, so the advice to install libhxcpp could not be taken there.
+  The banner says `hxcpp 4.3.0, ceramic's own` instead of calling it a fallback, and
+  `-D hxscript_require_libhxcpp` still stops the build.
+- **A call shim answers a bare name and `super`.** Inside a scripted subclass, `scale(2)` was a
+  null function and `super.scale(2)` an unknown name while `this.scale(2)` worked, and a script
+  bound to an object through `Interp.parent` could not call a shimmed member of it by name at all.
+  Only calls that failed reach the new path: one that resolves never asks the shim table.
+- **`test/run.sh` runs the JavaScript suite under node** when node is on `PATH`, rather than only
+  generating it.
+
+### Fixed
+
+- **A static holding null reads as null on hxcpp.** A class answers `is Enum` there, and a read
+  that found null went on to build an enum value out of the class's statics, so
+  `Screen.matchedHitVisual` read as a function and `!= null` said it was set. Interpreted scripts
+  only: compiled ones read the static directly.
+- **JavaScript.** The suite had never run there, and under node it failed thirty-one of its own
+  tests. None fail now.
+  - An abstract's wrapper could not find the abstract's implementation, which JavaScript emits
+    under the abstract's name and leaves out of `$hxClasses`, so every member, operator and
+    constructor of a host abstract failed with `Cannot read properties of null (reading 'apply')`.
+  - A host method called by bare name, through `super`, or from a bridge into the script ran with
+    `this` null or on the wrong object, since a method read off an object is not bound to it there.
+    Inside a scripted subclass of NME's `Sprite`, `addEventListener` stored its listener on the
+    interpreter. The same was true on neko.
+  - An abstract value with no `toString` of its own printed `[object Object]`.
+  - `insert`, `remove`, `contains`, `copy`, `resize`, `iterator` and `keyValueIterator` on an
+    `Array`, which Haxe inlines there, had nothing to call. They have shims now.
+  - A `@:forward` abstract over an `Array` pushed onto its box rather than onto the array, on neko
+    as well.
+  - A module importing an enum abstract stopped loading on `copy is not a function`.
+- **neko** passes `a parent method can be called`, `bare forwards everything` and `forwarded method
+  mutates`, three of the four failures `test/known-failing.txt` recorded for it, all the unbound
+  method above.
+
 ## 2.1.0
 
 Fifty-six pull requests from Tutez64 and a handful of follow-ups. Almost all of it is compiled
