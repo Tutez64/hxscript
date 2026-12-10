@@ -244,11 +244,19 @@ class Backend {
 	 * @param statics Bare names the host answers with a static of its own, each written
 	 *        `name=owner.path::field`. Compiled code has no interpreter to have them injected into,
 	 *        so it reaches them where they really live.
+	 * @param oneByOne Whether to try every module on its own even when the batch compiles whole, which
+	 *        is how what each module writes is known when the loader refuses the batch.
 	 * @return The compiled module, and which inputs were compiled or skipped.
 	 */
 	public static function compile(inputs:Array<Unit>, ?ambient:Array<String>, ?external:Array<String>,
-			?statics:Array<String>):Result {
+			?statics:Array<String>, oneByOne:Bool = false):Result {
 		#if hxscript_cppia
+		if (!oneByOne) {
+			var whole:Null<Result> = together(inputs, ambient, external, statics);
+			if (whole != null)
+				return whole;
+		}
+
 		var skipped:Array<Skip> = [];
 		var accepted:Array<Unit> = [];
 
@@ -319,6 +327,68 @@ class Backend {
 	}
 
 	#if hxscript_cppia
+	/**
+	 * Writes the whole batch with one emitter, which is what compiling it comes to when no module of
+	 * it is refused.
+	 *
+	 * The trials in `compile` prepare an emitter for every module, and preparing one declares every
+	 * module of the batch, so a batch cost the square of its size: a host with 177 modules spent six
+	 * seconds in them, against a third of a second in the pass that writes the batch. They are only
+	 * there to find the modules the emitter refuses, and the pass that writes the batch is the same one
+	 * the trials end with when they find none. So that pass is tried first, and the trials run only
+	 * when it throws.
+	 *
+	 * A module the host already gave up on is not offered here: it has to be left out, and so do the
+	 * modules that name it, which only the trials can say.
+	 *
+	 * @param inputs The modules to compile.
+	 * @param ambient Types usable without an import.
+	 * @param external Scripted classes elsewhere.
+	 * @param statics Bare names the host answers with a static of its own.
+	 * @return The compiled batch, or null when a module was refused and the trials have to find which.
+	 */
+	static function together(inputs:Array<Unit>, ?ambient:Array<String>, ?external:Array<String>,
+			?statics:Array<String>):Null<Result> {
+		if (inputs.length == 0)
+			return null;
+
+		for (input in inputs)
+			if (input.skip != null)
+				return null;
+
+		var emitter:Emitter = prepare(inputs, ambient, external, statics);
+		emitter.echoTarget = echoTarget;
+
+		var compiled:Array<String> = [];
+		var bytes:haxe.io.Bytes;
+
+		try {
+			for (input in inputs) {
+				emitter.emit(input.decls, moduleId(input));
+				compiled.push(moduleId(input));
+			}
+
+			bytes = emitter.finish();
+		} catch (e:Dynamic) {
+			return null;
+		}
+
+		if (emitter.echoed != null)
+			echoed = emitter.echoed;
+
+		/**
+		 * What each module writes is not known here: one emitter writes a string once, for whichever
+		 * module wrote it first. `mentions` is left empty, and `batch` asks the trials for it when the
+		 * loader refuses the batch and a culprit has to be found.
+		 */
+		return {
+			bytes: bytes,
+			compiled: compiled,
+			skipped: [],
+			globals: emitter.globalUses
+		};
+	}
+
 	/**
 	 * Builds an emitter that knows everything about a batch except which of it to write.
 	 *
@@ -539,6 +609,10 @@ class Backend {
 
 		if (whole && retryWithoutJit(result, group, env, report))
 			return;
+
+		// Written whole, so what each module writes was not recorded: the trials say.
+		if (result.compiled.length > 0 && !result.mentions.keys().hasNext())
+			result.mentions = compile(inputs, ambient.concat(aliases(group)), outside(group, env), statics, true).mentions;
 
 		if (group.length > 1 && narrowOnFailure && leaveOut(group, result, fault, env, report))
 			return;
